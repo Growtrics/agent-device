@@ -22,6 +22,13 @@ export type {
   AndroidUiHierarchySnapshotOptions,
 } from './ui-hierarchy-builder.ts';
 
+export type AndroidRangeInfo = {
+  type?: number;
+  min: number;
+  max: number;
+  current: number;
+};
+
 /** Parsed node metadata plus status/navigation subtree provenance when present. */
 export type AndroidUiNodeMetadata = {
   text: string | null;
@@ -44,6 +51,12 @@ export type AndroidUiNodeMetadata = {
   heading?: boolean;
   /** Helper-only: the localized role description an app set beside the class, verbatim. */
   roleDescription?: string;
+  /** Helper-only: state description text an app or widget set on the node (API 30 or later). */
+  stateDescription?: string;
+  /** Helper-only: whether the node exposes AccessibilityNodeInfo.RangeInfo. */
+  range?: boolean;
+  /** Helper-only: numeric bounds and current value from AccessibilityNodeInfo.RangeInfo. */
+  rangeInfo?: AndroidRangeInfo;
   /** Helper-only, present on a checkable control: the checked state of a switch, checkbox, or radio. */
   checked?: boolean;
   password?: boolean;
@@ -164,6 +177,22 @@ function readNodeAttributes(node: string): Omit<AndroidUiNodeMetadata, 'rect'> {
     const value = boolAttr(name);
     return value === undefined ? {} : ({ [key]: value } as Pick<AndroidUiNodeMetadata, Key>);
   };
+  const stateDescriptionRaw = getAttr('state-description');
+  const stateDescription = stateDescriptionRaw?.trim() || undefined;
+  const range = boolAttr('range');
+  const rangeType = numberAttr('range-type');
+  const rangeMin = numberAttr('range-min');
+  const rangeMax = numberAttr('range-max');
+  const rangeCurrent = numberAttr('range-current');
+  const rangeInfo: AndroidRangeInfo | undefined =
+    rangeMin !== undefined && rangeMax !== undefined && rangeCurrent !== undefined
+      ? {
+          ...(rangeType === undefined ? {} : { type: rangeType }),
+          min: rangeMin,
+          max: rangeMax,
+          current: rangeCurrent,
+        }
+      : undefined;
   return {
     text: getAttr('text'),
     ...optionalBoolAttr('textClipped', 'text-clipped'),
@@ -187,6 +216,9 @@ function readNodeAttributes(node: string): Omit<AndroidUiNodeMetadata, 'rect'> {
     ...optionalBoolAttr('selected', 'selected'),
     ...optionalBoolAttr('heading', 'heading'),
     ...optionalStringAttr('roleDescription', 'role-description'),
+    ...(stateDescription === undefined ? {} : { stateDescription }),
+    ...(range === undefined ? {} : { range }),
+    ...(rangeInfo === undefined ? {} : { rangeInfo }),
     ...optionalBoolAttr('checked', 'checked'),
     ...optionalNumberAttr('drawingOrder', 'drawing-order'),
     ...optionalBoolAttr('scrollable', 'scrollable'),
@@ -209,9 +241,9 @@ function readNodeAttributes(node: string): Omit<AndroidUiNodeMetadata, 'rect'> {
             screenReaderFocusable: boolAttr('screen-reader-focusable') === true,
             important: boolAttr('important'),
             focusAction: boolAttr('focus-action') === true,
-            stateDescription: Boolean(getAttr('state-description')),
+            stateDescription: Boolean(stateDescriptionRaw),
             collection: boolAttr('collection') === true,
-            range: boolAttr('range') === true,
+            range: range === true,
           },
         }),
   };
@@ -398,14 +430,31 @@ function normalizeAndroidUiHierarchyNode(
   return attachAndroidScreenReaderFacts(node, attrs.screenReader);
 }
 
+const RANGE_CONTROL_CLASS_PATTERN = /(?:slider|seekbar)/i;
+
 function androidFieldValue(attrs: AndroidUiNodeMetadata): string | null {
-  return (
-    fieldValue({
-      type: attrs.className,
-      text: attrs.text,
-      editable: attrs.editable,
-      password: attrs.password,
-      hintShowing: attrs.hintShowing,
-    }) ?? null
-  );
+  const value = fieldValue({
+    type: attrs.className,
+    text: attrs.text,
+    editable: attrs.editable,
+    password: attrs.password,
+    hintShowing: attrs.hintShowing,
+  });
+  if (value !== undefined) return value;
+  return androidRangeValue(attrs) ?? null;
+}
+
+function androidRangeValue(attrs: AndroidUiNodeMetadata): string | undefined {
+  const isRange =
+    attrs.rangeInfo !== undefined ||
+    attrs.range === true ||
+    RANGE_CONTROL_CLASS_PATTERN.test(attrs.className ?? '');
+  if (!isRange) return undefined;
+  if (attrs.stateDescription) return attrs.stateDescription;
+  if (!attrs.rangeInfo) return undefined;
+  const { min, max, current } = attrs.rangeInfo;
+  if (max > min) {
+    return `${Math.round(((current - min) / (max - min)) * 100) || 0}%`;
+  }
+  return String(current);
 }
