@@ -1,0 +1,76 @@
+name: Fork release
+
+# Builds the patched package and attaches it to a GitHub release of this fork.
+# The tag is the version: `0.22.10-tt.1` is upstream 0.22.10 plus the commits on `tt/0.22.10`.
+# Upstream's own release workflow only reacts to `v*` tags, so it never runs for these.
+
+on:
+  push:
+    tags:
+      - '[0-9]+.[0-9]+.[0-9]+-tt.[0-9]+'
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Test, pack and release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ github.ref_name }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js and dependencies
+        uses: ./.github/actions/setup-node-pnpm
+
+      - name: Setup Android SDK
+        uses: ./.github/actions/setup-android-sdk
+
+      # `release-version.mjs stamp` refuses a `-tt.N` version, so the tag is written directly.
+      - name: Set the package version from the tag
+        run: npm pkg set version="$VERSION"
+
+      - name: Type check
+        run: pnpm typecheck
+
+      - name: Test the Android package
+        run: pnpm exec vitest run packages/platform-android
+
+      - name: Build
+        run: pnpm build
+
+      # Compiles both Android helpers, runs their Java tests and signs them with a throwaway key.
+      # A device that has a helper with another signature gets it replaced on the next session.
+      - name: Prepare the helpers and the Apple runner source
+        run: pnpm prepare:publish-assets
+
+      - name: Pack
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/pack"
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/pack"
+
+      - name: Check that the package installs and starts
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/consumer" && cd "$RUNNER_TEMP/consumer"
+          npm init -y > /dev/null
+          npm install --ignore-scripts --no-audit --no-fund "$RUNNER_TEMP/pack/agent-device-$VERSION.tgz"
+          [ "$(npx --no-install agent-device --version)" = "$VERSION" ]
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          file="$RUNNER_TEMP/pack/agent-device-$VERSION.tgz"
+          integrity="sha512-$(openssl dgst -sha512 -binary "$file" | base64 -w0)"
+          gh release create "$VERSION" "$file" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$VERSION" --notes "Integrity: \`$integrity\`"
